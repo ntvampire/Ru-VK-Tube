@@ -1,11 +1,16 @@
 package com.ruvk.tube.ui.main
 
+import android.Manifest
 import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.app.SearchManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
@@ -21,6 +26,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -68,9 +74,14 @@ class MainActivity : FragmentActivity() {
     // Поиск по каталогу
     private lateinit var searchContainer: LinearLayout
     private lateinit var searchEditText: EditText
+    private lateinit var searchMicBtn: ImageView
     private lateinit var searchClearBtn: ImageView
     private var searchJob: Job? = null
     private var currentFeedJob: Job? = null
+
+    // Голосовой ввод в поиске
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isVoiceListening = false
 
     // Бесконечная пагинация
     private var currentPage: Int = 1
@@ -259,6 +270,7 @@ class MainActivity : FragmentActivity() {
 
         searchContainer = findViewById(R.id.search_container)
         searchEditText = findViewById(R.id.search_edit_text)
+        searchMicBtn = findViewById(R.id.search_mic_btn)
         searchClearBtn = findViewById(R.id.search_clear_btn)
 
         sideMenuContainer = findViewById(R.id.side_menu_container)
@@ -292,10 +304,24 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
+            if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT &&
+                searchEditText.selectionEnd >= searchEditText.text.length
+            ) {
+                if (searchMicBtn.requestFocus()) {
+                    return@setOnKeyListener true
+                }
+            }
             false
         }
 
+        searchEditText.nextFocusRightId = R.id.search_mic_btn
+        searchMicBtn.nextFocusLeftId = R.id.search_edit_text
+        searchMicBtn.nextFocusRightId = R.id.search_mic_btn
+        searchMicBtn.setOnClickListener { onVoiceButtonClick() }
+
+        searchClearBtn.nextFocusLeftId = R.id.search_mic_btn
         searchClearBtn.setOnClickListener {
+            stopVoiceListening()
             searchEditText.setText("")
             searchEditText.requestFocus()
         }
@@ -320,6 +346,7 @@ class MainActivity : FragmentActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 val query = s?.toString()?.trim() ?: ""
                 searchClearBtn.visibility = if (query.isNotEmpty()) View.VISIBLE else View.GONE
+                searchMicBtn.nextFocusRightId = if (query.isNotEmpty()) R.id.search_clear_btn else R.id.search_mic_btn
                 if (sideMenuAdapter.selectedCategory == NumCategory.SEARCH) {
                     searchJob?.cancel()
                     if (query.length >= 2) {
@@ -526,6 +553,9 @@ class MainActivity : FragmentActivity() {
         preservePosition: Boolean = false,
         clearList: Boolean = true
     ) {
+        if (category != NumCategory.SEARCH) {
+            stopVoiceListening()
+        }
         currentFeedJob?.cancel()
         currentPage = 1
         canLoadMore = true
@@ -1166,6 +1196,138 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun onVoiceButtonClick() {
+        if (isVoiceListening) {
+            stopVoiceListening()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            startVoiceListening()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), VOICE_PERMISSION_REQUEST)
+        }
+    }
+
+    private fun startVoiceListening() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            Toast.makeText(this, "Голосовой ввод недоступен на устройстве", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val recognizer = speechRecognizer ?: runCatching {
+            SpeechRecognizer.createSpeechRecognizer(this).also {
+                it.setRecognitionListener(voiceListener)
+                speechRecognizer = it
+            }
+        }.getOrNull()
+        if (recognizer == null) {
+            Toast.makeText(this, "Не удалось запустить распознавание", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val voiceIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+        }
+        runCatching { recognizer.startListening(voiceIntent) }
+            .onSuccess { setVoiceListeningUi(true) }
+            .onFailure {
+                setVoiceListeningUi(false)
+                Toast.makeText(this, "Не удалось запустить распознавание", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    private fun stopVoiceListening() {
+        if (isVoiceListening) {
+            runCatching { speechRecognizer?.cancel() }
+        }
+        setVoiceListeningUi(false)
+    }
+
+    private fun setVoiceListeningUi(listening: Boolean) {
+        isVoiceListening = listening
+        if (!::searchEditText.isInitialized || !::searchMicBtn.isInitialized) return
+        searchEditText.hint = if (listening) "Слушаю…" else "Поиск фильмов и сериалов..."
+        searchMicBtn.setColorFilter(
+            ContextCompat.getColor(this, if (listening) R.color.brand_primary else R.color.text_primary)
+        )
+        searchMicBtn.contentDescription = if (listening) "Остановить голосовой ввод" else "Голосовой поиск"
+    }
+
+    private fun applyVoiceQuery(phrase: String, submit: Boolean) {
+        searchEditText.setText(phrase)
+        searchEditText.setSelection(phrase.length)
+        if (submit && phrase.isNotBlank() && sideMenuAdapter.selectedCategory == NumCategory.SEARCH) {
+            searchJob?.cancel()
+            performSearch(phrase.trim())
+        }
+    }
+
+    private val voiceListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val phrase = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()?.trim().orEmpty()
+            if (phrase.isNotEmpty()) applyVoiceQuery(phrase, submit = false)
+        }
+
+        override fun onResults(results: Bundle?) {
+            val phrase = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()?.trim().orEmpty()
+            setVoiceListeningUi(false)
+            if (phrase.isNotEmpty()) {
+                applyVoiceQuery(phrase, submit = true)
+            } else {
+                Toast.makeText(this@MainActivity, "Ничего не расслышал — попробуй ещё", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        override fun onError(error: Int) {
+            setVoiceListeningUi(false)
+            val message = when (error) {
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Нужно разрешение на микрофон"
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Ничего не расслышал — попробуй ещё"
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Нет сети для распознавания"
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Распознаватель занят"
+                else -> "Ошибка распознавания ($error)"
+            }
+            Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == VOICE_PERMISSION_REQUEST) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startVoiceListening()
+            } else {
+                Toast.makeText(this, "Нужно разрешение на микрофон", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun onStop() {
+        stopVoiceListening()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        runCatching { speechRecognizer?.destroy() }
+        speechRecognizer = null
+        super.onDestroy()
+    }
+
     private fun clearHeroSpotlight() {
         detailsFetchJob?.cancel()
         currentMediaItem = null
@@ -1231,5 +1393,6 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         const val EXTRA_TARGET_CATEGORY = "extra_target_category"
+        private const val VOICE_PERMISSION_REQUEST = 1001
     }
 }
