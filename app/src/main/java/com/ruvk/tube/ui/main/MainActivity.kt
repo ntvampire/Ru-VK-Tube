@@ -317,9 +317,14 @@ class MainActivity : FragmentActivity() {
         searchEditText.nextFocusRightId = R.id.search_mic_btn
         searchMicBtn.nextFocusLeftId = R.id.search_edit_text
         searchMicBtn.nextFocusRightId = R.id.search_mic_btn
+        searchMicBtn.nextFocusDownId = R.id.poster_grid_view
         searchMicBtn.setOnClickListener { onVoiceButtonClick() }
+        searchMicBtn.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus && isVoiceListening) stopVoiceListening()
+        }
 
         searchClearBtn.nextFocusLeftId = R.id.search_mic_btn
+        searchClearBtn.nextFocusDownId = R.id.poster_grid_view
         searchClearBtn.setOnClickListener {
             stopVoiceListening()
             searchEditText.setText("")
